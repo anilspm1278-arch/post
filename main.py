@@ -10,8 +10,9 @@ from flask import Flask, request, jsonify, Response
 from curl_cffi import requests as creq
 
 # ═══════════════════════════════════════════════════════════
-#  AYUSH FB COMMANDER — Premium Python Flask Server v4
-#  ~ Power Off Mahakal 🔱 · Live Terminal Edition
+#  AYUSH FB COMMANDER — Premium Flask Server v6
+#  ~ Power Off Mahakal 🔱
+#  Chhote chunks (10-12 words) + Photo URL comment support
 # ═══════════════════════════════════════════════════════════
 
 app = Flask(__name__)
@@ -25,11 +26,9 @@ UA = (
 tasks = {}
 tasks_lock = threading.Lock()
 
-# ─── Live Log Buffer (seq based) ─────────────────────────────
-logs_buf = deque(maxlen=1200)
+logs_buf = deque(maxlen=1500)
 logs_lock = threading.Lock()
 _log_seq = 0
-
 _orig_print = print
 
 
@@ -38,7 +37,6 @@ def ts():
 
 
 def log(level, msg):
-    """level: INFO | OK | FAIL | WARN | STEP"""
     global _log_seq
     with logs_lock:
         _log_seq += 1
@@ -60,6 +58,44 @@ def make_id():
     return uuid.uuid4().hex[:10]
 
 
+# ─── Comment Chunk Splitter (No More Long Error) ─────────────
+
+def clean_text(text):
+    text = str(text or "")
+    text = text.replace("\r", " ").replace("\n", " ")
+    text = re.sub(r"\s+", " ", text).strip()
+    return text
+
+
+def split_into_chunks(text, words_per_chunk=12, max_chars=220):
+    """
+    Long comment ko 10-12 word ke chhote chunks me todta hai.
+    Har chunk alag comment ban kar jayega.
+    """
+    text = clean_text(text)
+    if not text:
+        return []
+    words = text.split()
+    chunks = []
+    cur = []
+    cur_len = 0
+
+    for w in words:
+        add_len = len(w) + (1 if cur else 0)
+        if cur and (len(cur) >= words_per_chunk or cur_len + add_len > max_chars):
+            chunks.append(" ".join(cur))
+            cur = [w]
+            cur_len = len(w)
+        else:
+            cur.append(w)
+            cur_len += add_len
+
+    if cur:
+        chunks.append(" ".join(cur))
+
+    return chunks
+
+
 # ─── FB Error Decoder ────────────────────────────────────────
 
 FB_ERROR_MAP = {
@@ -69,14 +105,12 @@ FB_ERROR_MAP = {
     (190, 467): "Invalid session token",
     (190, None): "Access token expired / invalid",
     (10, None): "Permission denied (app not authorized)",
-    (100, None): "Invalid parameter (post ID galat ya private)",
-    (200, None): "Permission error — page/user ko comment ki ijaazat nahi",
+    (100, None): "Invalid parameter (post ID / photo URL galat)",
+    (200, None): "Permission error — comment ki ijaazat nahi",
     (368, None): "Temporarily blocked — spam/rate limit",
     (506, None): "Duplicate comment — same text pehle bhej diya",
     (613, None): "Rate limit — thoda ruk ke try karo",
-    (80000, None): "Rate limit (code 80000)",
-    (80001, None): "Rate limit (code 80001)",
-    (1340004, None): "Graph API rate limit",
+    (1701, 1446011): "Post/comment bahut lamba (chunk chhota karke retry karo)",
 }
 
 
@@ -89,10 +123,7 @@ def decode_fb_error(err):
     typ = err.get("type", "")
     trace = err.get("fbtrace_id", "")
 
-    reason = FB_ERROR_MAP.get((code, sub)) or FB_ERROR_MAP.get((code, None))
-    if not reason:
-        reason = msg
-
+    reason = FB_ERROR_MAP.get((code, sub)) or FB_ERROR_MAP.get((code, None)) or msg
     parts = [f"code={code}"]
     if sub:
         parts.append(f"sub={sub}")
@@ -326,14 +357,10 @@ def extract_page_token(sess, dtsg, lsd, jazoest, uid, page_id):
 
 
 def resolve_entry(raw_entry, index, page_id="", target_type="auto"):
-    """
-    Returns: (token, label, sess, err_reason)
-    """
     entry = (raw_entry or "").strip()
     if not entry:
         return None, None, None, "empty cookie line"
 
-    # Case 1: Direct Access Token
     if is_access_token(entry):
         log("STEP", f"Cookie #{index+1}: Direct token detect hua — verifying...")
         sess = creq.Session(impersonate="chrome")
@@ -345,7 +372,6 @@ def resolve_entry(raw_entry, index, page_id="", target_type="auto"):
         log("FAIL", f"Cookie #{index+1}: ❌ Direct token INVALID — {decode_fb_error(err)}")
         return None, None, None, decode_fb_error(err)
 
-    # Case 2: Cookie string / JSON
     cdict = parse_cookie_to_dict(entry)
     if not cdict.get("c_user") or not cdict.get("xs"):
         reason = f"c_user={bool(cdict.get('c_user'))} xs={bool(cdict.get('xs'))} — missing"
@@ -361,7 +387,6 @@ def resolve_entry(raw_entry, index, page_id="", target_type="auto"):
     else:
         log("WARN", f"Cookie #{index+1}: fb_dtsg nahi mila (IP block ya cookie expired?)")
 
-    # 2A) Page ID specified
     if page_id and str(page_id).strip():
         pid = str(page_id).strip()
         if not dtsg:
@@ -383,7 +408,6 @@ def resolve_entry(raw_entry, index, page_id="", target_type="auto"):
         log("FAIL", f"Cookie #{index+1}: ❌ {reason}")
         return None, None, None, reason
 
-    # 2B) Main ID user token
     log("STEP", f"Cookie #{index+1}: Main ID user token nikaal raha hoon...")
     utok = extract_user_token(sess)
     if utok:
@@ -401,43 +425,56 @@ def resolve_entry(raw_entry, index, page_id="", target_type="auto"):
     return None, None, None, reason
 
 
-# ─── Comment Posting (FULL ERROR) ────────────────────────────
+# ─── Comment Posting (Chunk + Photo URL) ─────────────────────
 
-def send_comment(token, post_id, message, page_id="", sess=None):
-    """
-    Returns: (ok: bool, info: dict)
-    info = {"id": ...} on success OR {"error": decoded_string, "raw": dict} on fail
-    """
-    post_id = str(post_id).strip()
+def post_one_comment(client, post_id, message, token, photo_url=""):
     url = f"https://graph.facebook.com/{post_id}/comments/"
     data = {"message": message, "access_token": token}
-    client = sess or creq.Session(impersonate="chrome")
+    if photo_url:
+        data["attachment_url"] = photo_url
+
     try:
         r = client.post(url, data=data, timeout=30)
         j = r.json()
         if "id" in j:
-            return True, {"id": j["id"]}
-
+            return True, {"id": j["id"], "raw": j, "photo": bool(photo_url)}
         err = j.get("error") or {}
-        decoded = decode_fb_error(err)
-
-        # Retry with pageId_postId if underscore missing
-        if "_" not in post_id and page_id and str(page_id).strip():
-            alt = f"{str(page_id).strip()}_{post_id}"
-            r2 = client.post(
-                f"https://graph.facebook.com/{alt}/comments/",
-                data=data,
-                timeout=30,
-            )
-            j2 = r2.json()
-            if "id" in j2:
-                return True, {"id": j2["id"], "via": alt}
-            err2 = j2.get("error") or {}
-            return False, {"error": decode_fb_error(err2), "raw": err2}
-
-        return False, {"error": decoded, "raw": err}
+        return False, {"error": decode_fb_error(err), "raw": err}
     except Exception as e:
         return False, {"error": f"network/exception: {e}", "raw": {}}
+
+
+def send_comment(token, post_id, message, page_id="", sess=None, photo_url=""):
+    """
+    Ek chunk bhejta hai. Agar photo_url diya hai to attachment_url ke saath.
+    Agar photo fail ho to text-only retry karta hai.
+    """
+    post_id = str(post_id).strip()
+    client = sess or creq.Session(impersonate="chrome")
+
+    ok, info = post_one_comment(client, post_id, message, token, photo_url)
+    if ok:
+        return True, info
+
+    # underscore missing -> pageId_postId retry
+    if "_" not in post_id and page_id and str(page_id).strip():
+        alt = f"{str(page_id).strip()}_{post_id}"
+        ok2, info2 = post_one_comment(client, alt, message, token, photo_url)
+        if ok2:
+            info2["via"] = alt
+            return True, info2
+        info = info2
+
+    # photo URL galat ho to text-only retry
+    if photo_url:
+        log("WARN", f"    ⚠️ Photo attach fail — text-only retry: {info.get('error','')[:120]}")
+        ok3, info3 = post_one_comment(client, post_id, message, token, "")
+        if ok3:
+            info3["photo_failed"] = True
+            return True, info3
+        info = info3
+
+    return False, info
 
 
 # ─── Task Runner ─────────────────────────────────────────────
@@ -452,6 +489,8 @@ def run_task(task):
     log("INFO", f"  Cookies  : {len(task['cookies'])}")
     log("INFO", f"  Delay    : {task['delay']}s")
     log("INFO", f"  Mode     : {task['mode']}")
+    log("INFO", f"  PhotoURLs: {len(task.get('photoUrls') or [])}")
+    log("INFO", f"  Split    : {task.get('wordsPerChunk', 12)} words/chunk")
     log("STEP", "══════════════════════════════════════════")
 
     apis = []
@@ -479,13 +518,15 @@ def run_task(task):
         log("FAIL", f"Task {task['id']} — ❌ Saari cookies fail. Koi comment nahi jayega.")
         return
 
-    log("OK", f"Task {task['id']} — ✅ {len(apis)}/{len(task['cookies'])} cookies ready. Comment loop start.")
+    log("OK", f"Task {task['id']} — ✅ {len(apis)}/{len(task['cookies'])} cookies ready. Chunk comment loop start.")
     task["status"] = "running"
     task["activeCookies"] = len(apis)
 
     comment_idx = 0
     api_idx = 0
     cycle = 0
+    words_per_chunk = int(task.get("wordsPerChunk") or 12)
+    photo_urls = task.get("photoUrls") or []
 
     while task["status"] in ("running", "paused"):
         if task["status"] == "paused":
@@ -494,30 +535,66 @@ def run_task(task):
 
         api = apis[api_idx % len(apis)] if task["mode"] == "multi" else apis[0]
         raw_c = task["comments"][comment_idx % len(task["comments"])]
-        message = f"{task['prefix']} {raw_c}".strip() if task.get("prefix") else raw_c
 
-        preview = message[:60] + ("..." if len(message) > 60 else "")
-        log("STEP", f"[Cycle {cycle+1}] Cookie#{api['idx']+1} ({api['label']}) → Post {task['postId']} → Comment: \"{preview}\"")
+        # Photo URL: ek line ka pehla chunk photo ke saath
+        photo_url = ""
+        if photo_urls:
+            photo_url = photo_urls[comment_idx % len(photo_urls)]
 
-        ok, info = send_comment(
-            api["token"],
-            task["postId"],
-            message,
-            page_id=api.get("page_id") or task.get("pageId", ""),
-            sess=api.get("sess"),
-        )
+        chunks = split_into_chunks(raw_c, words_per_chunk=words_per_chunk, max_chars=220)
+        if not chunks:
+            comment_idx += 1
+            continue
 
-        if ok:
-            task["sent"] += 1
-            cid = info.get("id", "?")
-            via = f" via {info['via']}" if info.get("via") else ""
-            log("OK", f"Task {task['id']} [#{task['sent']}] ✅ Comment SENT — id={cid}{via} — Cookie#{api['idx']+1} ({api['label']})")
-        else:
-            task["errors"] += 1
-            reason = info.get("error", "unknown")
-            log("FAIL", f"Task {task['id']} [ERR#{task['errors']}] ❌ Comment FAIL — Cookie#{api['idx']+1} ({api['label']})")
-            log("FAIL", f"    ↳ Post {task['postId']} | Reason: {reason}")
-            log("FAIL", f"    ↳ Comment: \"{preview}\"")
+        log("STEP", f"[Cycle {cycle+1}] Cookie#{api['idx']+1} ({api['label']}) → Post {task['postId']} → {len(chunks)} chunk(s), photo={'YES' if photo_url else 'NO'}")
+
+        for ci, chunk in enumerate(chunks):
+            if task["status"] == "stopped":
+                break
+            if task["status"] == "paused":
+                while task["status"] == "paused" and task["status"] != "stopped":
+                    time.sleep(0.3)
+                if task["status"] == "stopped":
+                    break
+
+            message = f"{task['prefix']} {chunk}".strip() if task.get("prefix") else chunk
+            use_photo = photo_url if ci == 0 else ""
+            preview = message[:60] + ("..." if len(message) > 60 else "")
+
+            log("STEP", f"  [Chunk {ci+1}/{len(chunks)}] → \"{preview}\"")
+
+            ok, info = send_comment(
+                api["token"],
+                task["postId"],
+                message,
+                page_id=api.get("page_id") or task.get("pageId", ""),
+                sess=api.get("sess"),
+                photo_url=use_photo,
+            )
+
+            if ok:
+                task["sent"] += 1
+                cid = info.get("id", "?")
+                via = f" via {info['via']}" if info.get("via") else ""
+                tag = " [PHOTO]" if info.get("photo") else ""
+                if info.get("photo_failed"):
+                    tag = " [PHOTO FAIL→TEXT]"
+                log("OK", f"Task {task['id']} [#{task['sent']}] ✅ SENT{tag} — id={cid}{via} — Cookie#{api['idx']+1}")
+            else:
+                task["errors"] += 1
+                reason = info.get("error", "unknown")
+                log("FAIL", f"Task {task['id']} [ERR#{task['errors']}] ❌ FAIL — Cookie#{api['idx']+1}")
+                log("FAIL", f"    ↳ Post {task['postId']} | Reason: {reason}")
+                log("FAIL", f"    ↳ Chunk: \"{preview}\"")
+
+            # Chunk ke beech chhota gap
+            if ci < len(chunks) - 1:
+                gap = min(task["delay"], 2)
+                end_at = time.time() + gap
+                while time.time() < end_at:
+                    if task["status"] == "stopped":
+                        break
+                    time.sleep(0.15)
 
         comment_idx += 1
         if comment_idx >= len(task["comments"]):
@@ -526,7 +603,6 @@ def run_task(task):
         if task["mode"] == "multi":
             api_idx += 1
 
-        # interruptible sleep
         end_at = time.time() + task["delay"]
         while time.time() < end_at:
             if task["status"] == "stopped":
@@ -592,14 +668,22 @@ def api_start():
         cookies = [c.strip() for c in cookies.splitlines() if c.strip()]
     if not cookies:
         return jsonify({"error": "At least one cookie required"}), 400
+
     post_id = (d.get("postId") or "").strip()
     if not post_id:
         return jsonify({"error": "Post ID required"}), 400
+
     comments = d.get("comments") or []
     if isinstance(comments, str):
         comments = [c.strip() for c in comments.splitlines() if c.strip()]
     if not comments:
         return jsonify({"error": "Comments required"}), 400
+
+    photo_urls = d.get("photoUrls") or []
+    if isinstance(photo_urls, str):
+        photo_urls = [p.strip() for p in photo_urls.splitlines() if p.strip()]
+    else:
+        photo_urls = [str(p).strip() for p in photo_urls if str(p).strip()]
 
     tid = make_id()
     task = {
@@ -611,6 +695,8 @@ def api_start():
         "prefix": d.get("prefix") or "",
         "delay": max(1, int(d.get("delay") or 5)),
         "comments": [str(c).strip() for c in comments if str(c).strip()],
+        "photoUrls": photo_urls,
+        "wordsPerChunk": max(5, min(30, int(d.get("wordsPerChunk") or 12))),
         "mode": d.get("mode") or "multi",
         "status": "starting",
         "sent": 0,
@@ -622,7 +708,7 @@ def api_start():
     }
     with tasks_lock:
         tasks[tid] = task
-    log("STEP", f"New task created: {tid} — Post={post_id}, Page={task['pageId'] or 'AUTO'}, Cookies={len(task['cookies'])}")
+    log("STEP", f"New task: {tid} — Post={post_id}, Page={task['pageId'] or 'AUTO'}, Cookies={len(task['cookies'])}, Photos={len(photo_urls)}")
 
     threading.Thread(target=run_task, args=(task,), daemon=True).start()
     return jsonify({"taskId": tid, "message": "Task started"})
@@ -707,7 +793,14 @@ def api_edit():
             if isinstance(cms, str):
                 cms = [x.strip() for x in cms.splitlines() if x.strip()]
             task["comments"] = [str(c).strip() for c in cms if str(c).strip()]
-    log("INFO", f"Task {tid} edited — postId={task.get('postId')} delay={task.get('delay')}")
+        if d.get("photoUrls") is not None:
+            pus = d["photoUrls"]
+            if isinstance(pus, str):
+                pus = [p.strip() for p in pus.splitlines() if p.strip()]
+            task["photoUrls"] = [str(p).strip() for p in pus if str(p).strip()]
+        if d.get("wordsPerChunk"):
+            task["wordsPerChunk"] = max(5, min(30, int(d["wordsPerChunk"])))
+    log("INFO", f"Task {tid} edited — postId={task.get('postId')} delay={task.get('delay')} chunk={task.get('wordsPerChunk')}")
     return jsonify({"message": "Task updated"})
 
 
@@ -718,7 +811,6 @@ def api_status():
 
 @app.route("/api/logs")
 def api_logs():
-    """Incremental logs — ?since=N sirf naye logs deta hai"""
     try:
         since = int(request.args.get("since", 0))
     except Exception:
@@ -757,10 +849,10 @@ def api_upload(tp):
 
 @app.route("/health")
 def health():
-    return jsonify({"status": "ok", "app": "AYUSH FB COMMANDER v4", "time": time.time()})
+    return jsonify({"status": "ok", "app": "AYUSH FB COMMANDER v6", "time": time.time()})
 
 
-# ─── Frontend (Mahakal Crimson-Gold + Big Live Terminal) ─────
+# ─── Frontend ────────────────────────────────────────────────
 
 HTML = r"""<!DOCTYPE html>
 <html lang="en">
@@ -863,7 +955,6 @@ th{color:#f5b041;font-size:10.5px;text-transform:uppercase}
 .b-start{background:rgba(255,215,0,.15);color:#ffd700;border:1px solid rgba(255,215,0,.35)}
 .b-stop{background:rgba(255,255,255,.1);color:#ccc}
 
-/* ─── BIG LIVE TERMINAL ─── */
 .terminal-card{padding:0;overflow:hidden}
 .term-head{
   display:flex;align-items:center;justify-content:space-between;
@@ -909,7 +1000,6 @@ th{color:#f5b041;font-size:10.5px;text-transform:uppercase}
 .log-STEP .log-msg{color:#ffd700;font-weight:700}
 
 .term-empty{color:#5a4a55;text-align:center;padding:30px;font-size:12px}
-
 .hint{font-size:11.5px;color:var(--muted);line-height:1.5;margin-top:8px}
 </style>
 </head>
@@ -921,7 +1011,7 @@ th{color:#f5b041;font-size:10.5px;text-transform:uppercase}
       <div class="trishul">🔱</div>
       <div>
         <h1>AYUSH FB COMMANDER</h1>
-        <p>Premium Server v4 · Live Terminal · Main ID + Page Cookie · <b>Power Off Mahakal</b></p>
+        <p>Premium Server v6 · Chunk Comments · Photo URL · Live Terminal · <b>Power Off Mahakal</b></p>
       </div>
     </div>
     <button class="voice-btn" id="voiceBtn">🔊 POWER OFF MAHAKAL</button>
@@ -969,7 +1059,11 @@ th{color:#f5b041;font-size:10.5px;text-transform:uppercase}
         </div>
       </div>
 
-      <div class="row">
+      <div class="row3">
+        <div>
+          <label>Words Per Chunk</label>
+          <input id="wordsPerChunk" type="number" min="5" max="30" value="12">
+        </div>
         <div>
           <label>Mode</label>
           <select id="mode">
@@ -985,18 +1079,20 @@ th{color:#f5b041;font-size:10.5px;text-transform:uppercase}
 
       <label>Cookies / Tokens (ek line par ek)</label>
       <textarea id="cookies" placeholder="c_user=...; xs=...; datr=...;
-EAA... (direct page/user token)
-[{&quot;key&quot;:&quot;c_user&quot;,&quot;value&quot;:&quot;...&quot;},...]"></textarea>
+EAA... (direct page/user token)"></textarea>
 
       <div class="flex mt">
         <label style="margin:0">Upload Comments (.txt)</label>
         <input type="file" id="cmFile" accept=".txt" style="flex:1;min-width:160px">
       </div>
 
-      <label>Comments (ek line par ek)</label>
+      <label>Comments (ek line par ek — auto 12-word chunks me split hoga)</label>
       <textarea id="comments" placeholder="Comment 1
-Comment 2
-Comment 3"></textarea>
+Comment 2"></textarea>
+
+      <label>Photo URLs (optional — ek line par ek direct image URL)</label>
+      <textarea id="photoUrls" placeholder="https://example.com/photo.jpg
+https://example.com/photo2.png"></textarea>
 
       <div class="flex mt">
         <button class="btn" id="startBtn">🚀 START TASK</button>
@@ -1004,7 +1100,7 @@ Comment 3"></textarea>
       </div>
       <p class="hint">
         🔱 <b>Page se comment:</b> Page ID daalo + Cookie (jis Main ID ko us Page ka admin hai) ya direct <code>EAA...</code> page token daalo.<br>
-        ⚡ <b>Main ID se comment:</b> Page ID khali chhodo aur cookie daalo.
+        📸 <b>Photo:</b> Photo URL line me direct image link do — pehle chunk ke saath photo attach hogi. Photo fail hui to text-only chala jayega.
       </p>
     </div>
 
@@ -1025,7 +1121,6 @@ Comment 3"></textarea>
     </div>
   </div>
 
-  <!-- BIG LIVE TERMINAL -->
   <div class="card terminal-card">
     <div class="term-head">
       <h2>💻 LIVE TERMINAL — Full Debug Stream <span class="term-dot" id="termDot"></span></h2>
@@ -1050,7 +1145,6 @@ Comment 3"></textarea>
 </div>
 
 <script>
-// ─── Voice: Power Off Mahakal ───────────────────────────────
 let hasSpoken = false;
 function speakMahakal(force){
   if(hasSpoken && !force) return;
@@ -1071,7 +1165,6 @@ document.addEventListener('click', () => { if(!hasSpoken) speakMahakal(false); }
 document.addEventListener('touchstart', () => { if(!hasSpoken) speakMahakal(false); }, { once: true });
 document.getElementById('voiceBtn').onclick = () => speakMahakal(true);
 
-// ─── File Upload Helpers ────────────────────────────────────
 async function uploadFile(inputEl, textareaEl){
   const f = inputEl.files[0];
   if(!f) return;
@@ -1080,12 +1173,11 @@ async function uploadFile(inputEl, textareaEl){
   const tp = inputEl.id === 'ckFile' ? 'cookies' : 'comments';
   const r = await fetch('/api/upload/' + tp, { method:'POST', body: fd });
   const d = await r.json();
-  if(d.lines) textareaEl.value = d.lines.join('\\n');
+  if(d.lines) textareaEl.value = d.lines.join('\n');
 }
 document.getElementById('ckFile').onchange = function(){ uploadFile(this, document.getElementById('cookies')); };
 document.getElementById('cmFile').onchange = function(){ uploadFile(this, document.getElementById('comments')); };
 
-// ─── Start Task ─────────────────────────────────────────────
 document.getElementById('startBtn').onclick = async () => {
   const btn = document.getElementById('startBtn');
   const payload = {
@@ -1094,9 +1186,11 @@ document.getElementById('startBtn').onclick = async () => {
     targetType: document.getElementById('targetType').value,
     prefix: document.getElementById('prefix').value.trim(),
     delay: parseInt(document.getElementById('delay').value) || 5,
+    wordsPerChunk: parseInt(document.getElementById('wordsPerChunk').value) || 12,
     mode: document.getElementById('mode').value,
-    cookies: document.getElementById('cookies').value.split(/\\r?\\n/).map(x=>x.trim()).filter(Boolean),
-    comments: document.getElementById('comments').value.split(/\\r?\\n/).map(x=>x.trim()).filter(Boolean),
+    cookies: document.getElementById('cookies').value.split(/\r?\n/).map(x=>x.trim()).filter(Boolean),
+    comments: document.getElementById('comments').value.split(/\r?\n/).map(x=>x.trim()).filter(Boolean),
+    photoUrls: document.getElementById('photoUrls').value.split(/\r?\n/).map(x=>x.trim()).filter(Boolean),
   };
   if(!payload.cookies.length){ alert('Cookies daalo'); return; }
   if(!payload.postId){ alert('Post ID daalo'); return; }
@@ -1116,10 +1210,9 @@ document.getElementById('startBtn').onclick = async () => {
 };
 
 document.getElementById('clearBtn').onclick = () => {
-  ['postId','pageId','prefix','cookies','comments'].forEach(id => document.getElementById(id).value = '');
+  ['postId','pageId','prefix','cookies','comments','photoUrls'].forEach(id => document.getElementById(id).value = '');
 };
 
-// ─── Task Actions ───────────────────────────────────────────
 async function taskAction(action, id, extra){
   const body = Object.assign({taskId: id}, extra || {});
   const r = await fetch('/api/' + action, {
@@ -1137,9 +1230,8 @@ function badgeCls(st){
   return 'b-start';
 }
 
-// ─── Terminal Logic (Incremental Logs) ──────────────────────
 let LOG_SEQ = 0;
-let ALL_LOGS = [];      // every log ever fetched
+let ALL_LOGS = [];
 let ACTIVE_FILTER = 'ALL';
 let PAUSE_SCROLL = false;
 const termBody = document.getElementById('termBody');
@@ -1208,7 +1300,6 @@ document.getElementById('filters').addEventListener('click', e => {
   renderLogs();
 });
 
-// ─── Status Polling ─────────────────────────────────────────
 async function poll(){
   try {
     const r = await fetch('/api/status');
